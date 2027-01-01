@@ -810,7 +810,7 @@ class Gallery {
     } else {
       // this.setRandomSketch()
       // console.log("example "+this.exampleIndex)
-      const max = 8;
+      const max = 9;
       const randomInt = Math.floor(Math.random() * max);
       let whichSketch = randomInt;//0;
       this.exampleIndex = whichSketch;

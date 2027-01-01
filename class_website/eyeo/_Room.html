@@ -1,0 +1,469 @@
+<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>The Room · Robert Hodgin · Eyeo 2012</title>
+<style>
+*{box-sizing:border-box}body{margin:0;overflow:hidden;background:#000;color:white;font:13px system-ui,sans-serif}
+canvas{display:block;width:100vw;height:100dvh;touch-action:none;cursor:grab}canvas:active{cursor:grabbing}
+#labels{position:fixed;inset:0;pointer-events:none}
+nav{position:fixed;bottom:max(14px,env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);width:max-content;max-width:96vw;display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:5px 8px;background:#101114ed;border:1px solid #ffffff35;padding:7px 10px;border-radius:12px;transition:opacity .4s}
+nav.idle:not(:hover):not(:focus-within){opacity:0;pointer-events:none}
+button,select{background:transparent;color:#eee;border:0;font:inherit;padding:7px 8px;min-width:29px;border-radius:5px;cursor:pointer}
+select{background:#27282b;max-width:55vw}button:hover{background:#404146}button[aria-pressed=true]{background:#eee;color:#121316}
+label,section{display:flex;align-items:center;gap:3px}label{color:#bbb;font-size:12px}input{accent-color:white;width:85px}output{width:34px;text-align:right;font-variant-numeric:tabular-nums}
+#help{position:absolute;bottom:calc(100% + 9px);max-width:93vw;width:360px;max-height:58dvh;overflow:auto;border:1px solid #ffffff35;background:#111216f7;border-radius:11px;padding:18px;line-height:1.6;color:#ccc}
+h2{margin:0;color:white;font-size:16px}p{margin:9px 0}#error{position:fixed;inset:15% 10%;background:#111;padding:24px;overflow:auto}
+#status{position:fixed;top:18px;left:20px;pointer-events:none;font-size:12px;letter-spacing:.05em;color:white;mix-blend-mode:difference}
+@media(max-width:600px){nav{gap:4px}button{padding:8px 6px}input{width:70px}}
+</style>
+<canvas aria-label="The Room interactive simulation"></canvas><div id="status"></div><pre id="error" hidden></pre>
+<nav aria-label="Simulation controls"><section id="custom"></section><section><button id="power" title="Space"></button><button id="pause" title="P">Pause</button><button id="view">View</button></section>
+<label id="time">Time <input type="range" aria-label="Simulation speed"><output></output></label>
+<section><button id="info" aria-label="Instructions" title="Instructions">?</button><button id="full" aria-label="Fullscreen" title="Fullscreen">⛶</button></section>
+<div id="help" hidden><h2>The Room</h2><p id="notes"></p><p>Drag to move the camera. Scroll to adjust the simulation. Press Space for the main switch and P to pause.</p><small>Robert Hodgin · Eyeo 2012 · WebGL edition</small></div></nav>
+<script>
+'use strict';
+const config={"name": "_Room", "dist": 450, "power": 1, "switch": ["Light off", "Light on"], "record": true, "speed": 60, "max": 120, "dims": [350, 200, 350], "spring": 0.5, "drag": 0.008, "min": 0};
+// Room units and time multipliers follow the Cinder source.
+const D=config.dims, X=[1,0,0], Y=[0,1,0], Z=[0,0,1], zero=[0,0,0];
+const {sin,cos,sqrt,abs,random}=Math, tau=2*Math.PI;
+const rand=(a,b)=>a+(b-a)*random(), sign=()=>random()<.5?-1:1;
+const add=(a,b,k=1)=>[a[0]+b[0]*k,a[1]+b[1]*k,a[2]+b[2]*k];
+const scale=(a,k)=>[a[0]*k,a[1]*k,a[2]*k];
+const dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+const cross=([x,y,z],[a,b,c])=>[y*c-z*b,z*a-x*c,x*b-y*a];
+const len=a=>sqrt(dot(a,a)), unit=a=>scale(a,1/(len(a)||1));
+function sphere(r=1){
+  const y=rand(-1,1), t=random()*tau, h=sqrt(1-y*y);
+  return [r*h*cos(t),r*y,r*h*sin(t)];
+}
+function circle(u,v,t){return add(scale(u,cos(t)),v,sin(t))}
+const $=q=>document.querySelector(q), canvas=$('canvas'),gl=canvas.getContext('webgl2',{alpha:false,antialias:true});
+function fail(e){$('#error').hidden=false;$('#error').textContent=e.message||String(e);console.error(e)}
+if(!gl){fail('WebGL 2 is required. Enable graphics acceleration and reload.');throw Error('WebGL 2 unavailable')}
+const W=[1,1,1],K=zero,axes=[X,Y,Z],clamp=(v,a=0,b=1)=>Math.max(a,Math.min(b,v)),mix=(a,b,t)=>add(scale(a,1-t),b,t);
+const sub=(a,b)=>add(a,b,-1),distance=(a,b)=>len(sub(a,b)),many=(n,fn)=>Array.from({length:n},(_,i)=>fn(i));
+const randomPos=(f=1)=>D.map(d=>rand(-d,d)*f);
+let home=[0,0,-config.dist],rest=home,eye=home,center=zero,velocity=zero,drag=zero,right,up,forward,zoom,aspect,pixel;
+let target=config.power,power=target,gravity=true,speed=config.speed,paused=false,time=0,fps=60,view=0,scene;
+const tex={},env=gl.createTexture();
+function compile(type,src){
+  const s=gl.createShader(type);
+  gl.shaderSource(s,'#version 300 es\nprecision highp float;precision highp int;\nprecision highp sampler2D;\n'+src);
+  gl.compileShader(s);if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(s));return s;
+}
+function program(v,f){
+  const p=gl.createProgram();gl.attachShader(p,compile(gl.VERTEX_SHADER,v));gl.attachShader(p,compile(gl.FRAGMENT_SHADER,f));gl.linkProgram(p);
+  if(!gl.getProgramParameter(p,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(p));
+  const u={};for(let i=0;i<gl.getProgramParameter(p,gl.ACTIVE_UNIFORMS);i++){
+    const k=gl.getActiveUniform(p,i).name.replace('[0]','');u[k]=gl.getUniformLocation(p,k);
+  }
+  return {p,u};
+}
+function bind(t,i=0,type=gl.TEXTURE_2D){gl.activeTexture(gl.TEXTURE0+i);gl.bindTexture(type,t)}
+function texture(w,h,data,format=gl.RGBA8,type=gl.UNSIGNED_BYTE,filter=gl.LINEAR,wrap=gl.CLAMP_TO_EDGE){
+  const t=gl.createTexture();bind(t);gl.texImage2D(gl.TEXTURE_2D,0,format,w,h,0,gl.RGBA,type,data);
+  for(const k of [gl.TEXTURE_MIN_FILTER,gl.TEXTURE_MAG_FILTER])gl.texParameteri(gl.TEXTURE_2D,k,filter);
+  for(const k of [gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T])gl.texParameteri(gl.TEXTURE_2D,k,wrap);
+  return t;
+}
+async function load(){
+  const assets={"icon": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAKAAAACgCAIAAAAErfB6AAAACXBIWXMAAAsTAAALEwEAmpwYAAAKT2lDQ1BQaG90b3Nob3AgSUNDIHByb2ZpbGUAAHjanVNnVFPpFj333vRCS4iAlEtvUhUIIFJCi4AUkSYqIQkQSoghodkVUcERRUUEG8igiAOOjoCMFVEsDIoK2AfkIaKOg6OIisr74Xuja9a89+bN/rXXPues852zzwfACAyWSDNRNYAMqUIeEeCDx8TG4eQuQIEKJHAAEAizZCFz/SMBAPh+PDwrIsAHvgABeNMLCADATZvAMByH/w/qQplcAYCEAcB0kThLCIAUAEB6jkKmAEBGAYCdmCZTAKAEAGDLY2LjAFAtAGAnf+bTAICd+Jl7AQBblCEVAaCRACATZYhEAGg7AKzPVopFAFgwABRmS8Q5ANgtADBJV2ZIALC3AMDOEAuyAAgMADBRiIUpAAR7AGDIIyN4AISZABRG8lc88SuuEOcqAAB4mbI8uSQ5RYFbCC1xB1dXLh4ozkkXKxQ2YQJhmkAuwnmZGTKBNA/g88wAAKCRFRHgg/P9eM4Ors7ONo62Dl8t6r8G/yJiYuP+5c+rcEAAAOF0ftH+LC+zGoA7BoBt/qIl7gRoXgugdfeLZrIPQLUAoOnaV/Nw+H48PEWhkLnZ2eXk5NhKxEJbYcpXff5nwl/AV/1s+X48/Pf14L7iJIEyXYFHBPjgwsz0TKUcz5IJhGLc5o9H/LcL//wd0yLESWK5WCoU41EScY5EmozzMqUiiUKSKcUl0v9k4t8s+wM+3zUAsGo+AXuRLahdYwP2SycQWHTA4vcAAPK7b8HUKAgDgGiD4c93/+8//UegJQCAZkmScQAAXkQkLlTKsz/HCAAARKCBKrBBG/TBGCzABhzBBdzBC/xgNoRCJMTCQhBCCmSAHHJgKayCQiiGzbAdKmAv1EAdNMBRaIaTcA4uwlW4Dj1wD/phCJ7BKLyBCQRByAgTYSHaiAFiilgjjggXmYX4IcFIBBKLJCDJiBRRIkuRNUgxUopUIFVIHfI9cgI5h1xGupE7yAAygvyGvEcxlIGyUT3UDLVDuag3GoRGogvQZHQxmo8WoJvQcrQaPYw2oefQq2gP2o8+Q8cwwOgYBzPEbDAuxsNCsTgsCZNjy7EirAyrxhqwVqwDu4n1Y8+xdwQSgUXACTYEd0IgYR5BSFhMWE7YSKggHCQ0EdoJNwkDhFHCJyKTqEu0JroR+cQYYjIxh1hILCPWEo8TLxB7iEPENyQSiUMyJ7mQAkmxpFTSEtJG0m5SI+ksqZs0SBojk8naZGuyBzmULCAryIXkneTD5DPkG+Qh8lsKnWJAcaT4U+IoUspqShnlEOU05QZlmDJBVaOaUt2ooVQRNY9aQq2htlKvUYeoEzR1mjnNgxZJS6WtopXTGmgXaPdpr+h0uhHdlR5Ol9BX0svpR+iX6AP0dwwNhhWDx4hnKBmbGAcYZxl3GK+YTKYZ04sZx1QwNzHrmOeZD5lvVVgqtip8FZHKCpVKlSaVGyovVKmqpqreqgtV81XLVI+pXlN9rkZVM1PjqQnUlqtVqp1Q61MbU2epO6iHqmeob1Q/pH5Z/YkGWcNMw09DpFGgsV/jvMYgC2MZs3gsIWsNq4Z1gTXEJrHN2Xx2KruY/R27iz2qqaE5QzNKM1ezUvOUZj8H45hx+Jx0TgnnKKeX836K3hTvKeIpG6Y0TLkxZVxrqpaXllirSKtRq0frvTau7aedpr1Fu1n7gQ5Bx0onXCdHZ4/OBZ3nU9lT3acKpxZNPTr1ri6qa6UbobtEd79up+6Ynr5egJ5Mb6feeb3n+hx9L/1U/W36p/VHDFgGswwkBtsMzhg8xTVxbzwdL8fb8VFDXcNAQ6VhlWGX4YSRudE8o9VGjUYPjGnGXOMk423GbcajJgYmISZLTepN7ppSTbmmKaY7TDtMx83MzaLN1pk1mz0x1zLnm+eb15vft2BaeFostqi2uGVJsuRaplnutrxuhVo5WaVYVVpds0atna0l1rutu6cRp7lOk06rntZnw7Dxtsm2qbcZsOXYBtuutm22fWFnYhdnt8Wuw+6TvZN9un2N/T0HDYfZDqsdWh1+c7RyFDpWOt6azpzuP33F9JbpL2dYzxDP2DPjthPLKcRpnVOb00dnF2e5c4PziIuJS4LLLpc+Lpsbxt3IveRKdPVxXeF60vWdm7Obwu2o26/uNu5p7ofcn8w0nymeWTNz0MPIQ+BR5dE/C5+VMGvfrH5PQ0+BZ7XnIy9jL5FXrdewt6V3qvdh7xc+9j5yn+M+4zw33jLeWV/MN8C3yLfLT8Nvnl+F30N/I/9k/3r/0QCngCUBZwOJgUGBWwL7+Hp8Ib+OPzrbZfay2e1BjKC5QRVBj4KtguXBrSFoyOyQrSH355jOkc5pDoVQfujW0Adh5mGLw34MJ4WHhVeGP45wiFga0TGXNXfR3ENz30T6RJZE3ptnMU85ry1KNSo+qi5qPNo3ujS6P8YuZlnM1VidWElsSxw5LiquNm5svt/87fOH4p3iC+N7F5gvyF1weaHOwvSFpxapLhIsOpZATIhOOJTwQRAqqBaMJfITdyWOCnnCHcJnIi/RNtGI2ENcKh5O8kgqTXqS7JG8NXkkxTOlLOW5hCepkLxMDUzdmzqeFpp2IG0yPTq9MYOSkZBxQqohTZO2Z+pn5mZ2y6xlhbL+xW6Lty8elQfJa7OQrAVZLQq2QqboVFoo1yoHsmdlV2a/zYnKOZarnivN7cyzytuQN5zvn//tEsIS4ZK2pYZLVy0dWOa9rGo5sjxxedsK4xUFK4ZWBqw8uIq2Km3VT6vtV5eufr0mek1rgV7ByoLBtQFr6wtVCuWFfevc1+1dT1gvWd+1YfqGnRs+FYmKrhTbF5cVf9go3HjlG4dvyr+Z3JS0qavEuWTPZtJm6ebeLZ5bDpaql+aXDm4N2dq0Dd9WtO319kXbL5fNKNu7g7ZDuaO/PLi8ZafJzs07P1SkVPRU+lQ27tLdtWHX+G7R7ht7vPY07NXbW7z3/T7JvttVAVVN1WbVZftJ+7P3P66Jqun4lvttXa1ObXHtxwPSA/0HIw6217nU1R3SPVRSj9Yr60cOxx++/p3vdy0NNg1VjZzG4iNwRHnk6fcJ3/ceDTradox7rOEH0x92HWcdL2pCmvKaRptTmvtbYlu6T8w+0dbq3nr8R9sfD5w0PFl5SvNUyWna6YLTk2fyz4ydlZ19fi753GDborZ752PO32oPb++6EHTh0kX/i+c7vDvOXPK4dPKy2+UTV7hXmq86X23qdOo8/pPTT8e7nLuarrlca7nuer21e2b36RueN87d9L158Rb/1tWeOT3dvfN6b/fF9/XfFt1+cif9zsu72Xcn7q28T7xf9EDtQdlD3YfVP1v+3Njv3H9qwHeg89HcR/cGhYPP/pH1jw9DBY+Zj8uGDYbrnjg+OTniP3L96fynQ89kzyaeF/6i/suuFxYvfvjV69fO0ZjRoZfyl5O/bXyl/erA6xmv28bCxh6+yXgzMV70VvvtwXfcdx3vo98PT+R8IH8o/2j5sfVT0Kf7kxmTk/8EA5jz/GMzLdsAAAAgY0hSTQAAeiUAAICDAAD5/wAAgOkAAHUwAADqYAAAOpgAABdvkl/FRgAABXFJREFUeNrs2jtS60gUxnGLRN1yaFtTRGyEKarYGiSEfoEXQICtlx0TWZbkmE0wRRV78ATUuO6gbll+6vX/cnGv9atzTnerWy1CCCGEFJ7Nf4miqNPp8EIqEdM0Xdfd/JHdwJvNJgxDjMsfIYTjOJv/JxfwTx3bts1LLG2klEEQbFLJC7zZbNbrda/X41VWSNd1Xe0zw+Ew/UCSJBiXUNf3/TSW53mmaWY9OR6P04/Fcdztdnmt5Zm7St0gCIQQu59/fn5OP7xarTAuie6vNfNW17KsvH9FWcdRFGFc+I4ovWbeo3b/zGQySf8h9k7F6s5mszTKYrGQUu795wzDUNYxxuXZ7/6sqg7R3WYwGDCPS6vruu6ONTPG1Z27nuftPXd1GY1G6X9guVzSq4uau8d25pxnIKyri+rMJ9alV9dt7u7Vq1lXn0NX15lPNnf36tVhGFLHZd8R0atLsqpSnkQ6jnP22sW4qB2R67oX1WXvdKbOPJ1O06/U9/0CdLPnMcYnXDMXppvdq7kjkD9SSuXcvcSa+eA6juOY+1w5dZVf74uv3Z3zGOODdS+3IzqyVydJgrEulmUpb81dekd0vDHzWFm7St3dt+aKje4eCPvjX2tm3d2MPe5VFRLDMJR39sIwpI6zd0RBELTb7Qr8AN1dH/ZOGbUbBEHpVlUHGDe8V2d8I6qS7tZYd5bZTGOdru/71dPdpt/v06tb+tvq57qbgXEZVlXlOqs6Jrp7IE3o1bWauxnzWHleXft5LKW86K25YqP77nR/f397e/t37XJ3d+d5XpVOIs9k3KjUZ+7uNY8bklrN3Yx53Mw6dhyn/rrbKIdTjbNer2vemX/l8fGxUcCvr6/NOrd7enpqFPDb2xvAAANc2UynU4ABBpgWDTDAAAMMMMAAAwwwwAADDDDAAAMMMMAAAwwwwADzNQlgKhhggAEGGGCAAQYYYIABBhhggAEGGGCAAQYYYIABBhhggAEGGGA++ANMBQMMMMAAAwwwwAADDDDAAAMMMMAAAwwwwAADDDDAAAMMMMAAAwwwwAADDDDAAAMMMMAAAwwwwAADDDDAAAMMMMAAAwwwwAADDDDAAAMMMMA1zcPDQ6OAX19fG6QrhHh/f28U8MfHR7fbbYqu4zib5mW1WvV6PXRrblznOhZCzGaz9M/+/v7+/Pz8p3b5+vpK/9jlcllPY13tuq57c3Nj2/Zf9Ypt29fX16PRqBHGQgjXddM/1XEcKWW9p1K/36/5PNZ1Ztd1a6/7k+FwWNt5LISYTqfpn+d5XkN0W62WYRj17NVSSt3cbY7u1ngwGKRfRRiGVTXWraocxxFCtBoZ3TyunrGUUrmqalRn3mse27ZdJV3f95Wd2bKsVrNjGIbSOI7jahhblhUEAZ0521jZq5MkKbtxRu2im6dXJ0lS3v2x7jRjPp/TmZV5eXlRzuNOp1O6/6tpmjrddruNpTJXV1dK49LtnXQ7oiAIqN2d83g8HqdfXRRFZTHWnUTO5/OG74jyG+vquPheratd9rv7GivPMgs21q2qWDMfFuVZZmHnXBnfd9GtvLFpmsq5S2c+PrpefTnjjNpF9yTzWHdefYl5nDF3TdOE51TRfXc6r7Fpmro1M3P35FHW8Rl7dYYunbny81iny9ytw7qaHVGd57FO1/d9dAvv1cca69bMzN06rLn4el+JXh1F0SH3QIQQSl12RCWs4/V6vd89ECml53noljC6705xHOc1llIqb83RmUu+d8p1n8s0TWXtBkGAbqmivAcSx/GOdbXyG9FiseDmTQkzmUz23jtxJ7Ja81hpvFqt8gJzmlHRXp0L2PM8vgBWdM21G5jarVZ+7Z14IYQQQkjx+XcAxsqPmy72JkIAAAAASUVORK5CYII="};
+  await Promise.all(Object.entries(assets).map(async ([key,src])=>{
+    const img=new Image();img.src=src;await img.decode();
+    if(key.startsWith('cube')){
+      bind(env,3,gl.TEXTURE_CUBE_MAP);
+      const face=['PosX','NegX','PosY','NegY','PosZ','NegZ'].indexOf(key.slice(4));
+      gl.texImage2D(gl.TEXTURE_CUBE_MAP_POSITIVE_X+face,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,img);
+      gl.texParameteri(gl.TEXTURE_CUBE_MAP,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+    }else{
+      tex[key]=gl.createTexture();bind(tex[key]);
+      gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,img);gl.generateMipmap(gl.TEXTURE_2D);
+      for(const k of [gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T])gl.texParameteri(gl.TEXTURE_2D,k,gl.CLAMP_TO_EDGE);
+    }
+  }));
+}
+const cameraGL=`
+uniform vec3 eye,right,up,forward,dims;
+uniform vec2 zoom;
+uniform float power,pixel,clock;
+vec4 project(vec3 p){
+ vec3 v=p-eye;float z=dot(v,forward);
+ return vec4(vec2(dot(v,right),dot(v,up))*zoom,1.00001*z-2.00001,z);
+}`;
+function use(prog){
+  const {p,u}=prog;gl.useProgram(p);
+  gl.uniform3fv(u.eye,eye);gl.uniform3fv(u.right,right);gl.uniform3fv(u.up,up);gl.uniform3fv(u.forward,forward);
+  gl.uniform3fv(u.dims,D);gl.uniform2f(u.zoom,zoom/aspect,zoom);gl.uniform1f(u.power,power);gl.uniform1f(u.pixel,pixel);gl.uniform1f(u.clock,time);
+  return u;
+}
+const basic=program(cameraGL+`
+layout(location=0) in vec3 pos;layout(location=1) in vec4 rgba;layout(location=2) in vec3 info;
+layout(location=3) in vec4 instance;layout(location=4) in vec4 shade;
+uniform int mode;
+out vec4 col;out vec3 world,aux;
+void main(){
+ world=pos;aux=info;col=rgba;
+ if(mode==3){world=instance.xyz+pos*instance.w;aux=pos;col=shade;}
+ gl_Position=(mode==5||mode==6)?vec4(pos,1.):project(world);
+ gl_PointSize=max(1.,pixel*info.x);
+}`,cameraGL+`
+in vec4 col;in vec3 world,aux;out vec4 frag;
+uniform int mode,lightCount;uniform sampler2D img;uniform samplerCube env;
+uniform float speed;uniform vec4 lights[12],colors[12];
+void main(){
+ frag=col;
+ if(mode==1){
+   float y=clamp(world.y/dims.y,0.,1.);
+   float glow=y*y*.25+pow(y,200.)+pow(max(y-.7,0.),3.)*4.;
+   float ao=1.-length(world)*.0015;
+   vec3 base=vec3(ao+(step(.5,-aux.y)+glow*(.5+speed*1.5))*(.5+.5*cos(power*15.707963)));
+   vec3 dark=vec3(max(0.,ao*.055));
+   for(int i=0;i<lightCount;i++){
+    vec3 d=lights[i].xyz-world;float r=length(d);
+    dark+=colors[i].rgb*max(0.,dot(aux,d/r))*pow(lights[i].w/max(1.,r),2.);
+   }
+   frag=vec4(mix(base,dark,power),1.);
+ }else if(mode==2||mode==5)frag*=texture(img,aux.xy);
+ else if(mode==3){
+   vec3 n=normalize(aux),v=normalize(eye-world),l=normalize(vec3(0,500,0)-world);
+   float diff=max(0.,dot(l,n)),facing=max(dot(n,v),0.),rim=pow(1.-facing,2.);
+   float spec=pow(max(0.,dot(n,normalize(l+v))),50.);
+   vec3 e=texture(env,reflect(v,n*vec3(1,1.5,1))).rgb;
+   vec3 rgb=col.rgb*(.24+.7*diff+.1*facing)+(.24*e.r+.24*rim+.55*spec);
+   if(col.a==1.)rgb=vec3((e.r*.3+.2+pow(max(0.,n.y*.3+.3),1.6)+e.g*.3)*rim+facing*.4*(world.y*.005+.8)+diff*.2);
+   if(col.a==2.)rgb=col.rgb;
+   if(col.a==3.)rgb=col.rgb*(.04+.2*diff+.12*facing)+rim*.21+spec*.35;
+   if(col.a==4.)rgb=col.rgb*(.32+.68*diff)+e.r*.17+rim*.32+spec*.85;
+   if(col.a==5.)rgb=col.rgb*(.44+.56*diff)+.13*rim;
+   frag=vec4(rgb,1.);
+ }else if(mode==4){
+   float d=length(aux.xy*2.-1.);
+   frag.a*=pow(max(0.,1.-d),3.);
+ }
+}`);
+function attrib(i,size,stride,offset,div=0){
+  gl.enableVertexAttribArray(i);gl.vertexAttribPointer(i,size,gl.FLOAT,false,stride*4,offset*4);gl.vertexAttribDivisor(i,div);
+}
+const stream=gl.createBuffer(),vao=gl.createVertexArray();
+gl.bindVertexArray(vao);gl.bindBuffer(gl.ARRAY_BUFFER,stream);attrib(0,3,10,0);attrib(1,4,10,3);attrib(2,3,10,7);
+function ballVAO(depth){
+  const a=.525731112,b=.850650808,pts=[[-a,0,b],[a,0,b],[-a,0,-b],[a,0,-b],[0,b,a],[0,b,-a],[0,-b,a],[0,-b,-a],[b,a,0],[-b,a,0],[b,-a,0],[-b,-a,0]];
+  const faces=[[0,4,1],[0,9,4],[9,5,4],[4,5,8],[4,8,1],[8,10,1],[8,3,10],[5,3,8],[5,2,3],[2,7,3],[7,10,3],[7,6,10],[7,11,6],[11,0,6],[0,1,6],[6,1,10],[9,0,11],[9,11,2],[9,2,5],[7,2,11]],data=[];
+  function tri(x,y,z,n){
+    if(!n){data.push(...x,...y,...z);return}
+    const i=unit(add(x,y)),j=unit(add(x,z)),k=unit(add(y,z));
+    tri(x,i,j,n-1);tri(y,k,i,n-1);tri(z,j,k,n-1);tri(i,k,j,n-1);
+  }
+  for(const f of faces)tri(...f.map(i=>pts[i]),depth);
+  const v=gl.createVertexArray();gl.bindVertexArray(v);gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(data),gl.STATIC_DRAW);attrib(0,3,3,0);
+  gl.bindBuffer(gl.ARRAY_BUFFER,stream);attrib(3,4,8,0,1);attrib(4,4,8,4,1);
+  return [v,data.length/3];
+}
+const meshes=[0,1,2,3,4].map(ballVAO);
+let data=new Float32Array(100000),count=0;
+function grow(){if(count+10>data.length){const b=new Float32Array(data.length*2);b.set(data);data=b}}
+function vert(p,c=W,a=1,u=0,v=0,w=0){
+  grow();data[count++]=p[0];data[count++]=p[1];data[count++]=p[2];data[count++]=c[0];data[count++]=c[1];data[count++]=c[2];data[count++]=a;data[count++]=u;data[count++]=v;data[count++]=w;
+}
+function line(a,b,c,alpha=1,end=alpha){vert(a,c,alpha);vert(b,c,end)}
+function quad(p,u,v,c=W,a=1){
+  const l=add(p,u,-.5),r=add(p,u,.5),A=add(l,v,.5),B=add(r,v,.5),C=add(r,v,-.5),E=add(l,v,-.5);
+  vert(A,c,a,0,0);vert(B,c,a,1,0);vert(C,c,a,1,1);vert(C,c,a,1,1);vert(E,c,a,0,1);vert(A,c,a,0,0);
+}
+function sprite(p,r,c=W,a=1){quad(p,scale(right,r),scale(up,r),c,a)}
+function upload(){gl.bindBuffer(gl.ARRAY_BUFFER,stream);gl.bufferData(gl.ARRAY_BUFFER,data,gl.STREAM_DRAW,0,count)}
+function setup(mode){
+  const u=use(basic);gl.uniform1i(u.mode,mode);gl.uniform1i(u.env,3);bind(env,3,gl.TEXTURE_CUBE_MAP);return u;
+}
+function flush(type=gl.TRIANGLES,mode=0,t){
+  if(!count)return;
+  if(mode!==1)setup(mode);
+  if(t)bind(t);gl.bindVertexArray(vao);upload();gl.drawArrays(type,0,count/10);count=0;
+}
+function ball(p,r,c=W,style=0){
+  grow();data[count++]=p[0];data[count++]=p[1];data[count++]=p[2];data[count++]=r;
+  data[count++]=c[0];data[count++]=c[1];data[count++]=c[2];data[count++]=style;
+}
+function balls(detail=1){
+  if(!count)return;
+  const [v,n]=meshes[detail];setup(3);gl.bindVertexArray(v);upload();gl.drawArraysInstanced(gl.TRIANGLES,0,n,count/8);count=0;
+}
+function blend(additive=false){gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,additive?gl.ONE:gl.ONE_MINUS_SRC_ALPHA)}
+function room(){
+  lighting();
+  for(let i=0;i<3;i++)for(const side of [-1,1]){
+    if(eye[i]*side>=D[i])continue;
+    const j=(i+1)%3,k=(i+2)%3,n=scale(axes[i],-side);
+    const p=scale(axes[i],side*D[i]),u=scale(axes[j],D[j]),v=scale(axes[k],D[k]);
+    for(const [x,y] of [[1,1],[1,-1],[-1,1],[-1,1],[1,-1],[-1,-1]])
+      vert(add(add(p,u,x),v,y),[(x+1)/2,(y+1)/2,1],1,...n);
+  }
+  send('room');
+  if(false && tex.icon){
+    const x=D[0]-40,y=-D[1]+75;
+    quad([x,y,D[2]],[-50,0,0],[0,50,0],scale(W,.5+.5*power),.5);flush(gl.TRIANGLES,2,tex.icon);
+    for(const [offset,f,h] of [[29,speed/config.max,4],[34,Math.min(1,fps/60),2]])
+      quad([x+25-25*f,y-offset,D[2]],scale(X,50*f),scale(Y,h),scale(W,power),.5);
+    flush();
+  }
+}
+function project(p){
+  const d=sub(p,eye),z=dot(d,forward),f=innerHeight*zoom*.5/z;
+  return [innerWidth*.5+dot(d,right)*f,innerHeight*.5-dot(d,up)*f,z,f];
+}
+function spring(){
+  const d=sub(eye,rest),n=unit(d),force=add(drag,n,-.02*len(d)-.25*dot(n,velocity));
+  const h=config.spring;velocity=add(velocity,force,h);eye=add(eye,velocity,h);velocity=scale(velocity,1-.04*h);
+  power+=(target-power)*.2;
+}
+function bounds(o,bounce=.75){
+  for(let i=0;i<3;i++){
+    const lim=D[i]-o.r;
+    if(abs(o.p[i])>lim){o.p[i]=Math.sign(o.p[i])*lim;o.v[i]=-Math.sign(o.p[i])*abs(o.v[i])*bounce}
+  }
+}
+function render(){
+  pixel=1;aspect=innerWidth/innerHeight;
+  const w=Math.round(innerWidth*pixel),h=Math.round(innerHeight*pixel);
+  if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h}
+  forward=unit(sub(center,eye));right=unit(cross(forward,Y));up=cross(right,forward);
+  zoom=Math.min(1,aspect*1.16)/Math.tan(65*tau/720);
+  gl.bindFramebuffer(gl.FRAMEBUFFER,null);gl.viewport(0,0,w,h);
+  gl.depthMask(true);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);blend();gl.disable(gl.DEPTH_TEST);
+  if(!scene.noRoom)room();
+  gl.enable(gl.DEPTH_TEST);scene.draw();gl.depthMask(true);
+}
+
+// GLSL 1.10 / 1.20 fragment stages from each project, paired with WebGL 2 vertex inputs.
+const sourceMaterials={"room": "uniform float power;\nuniform float lightPower;\nuniform float timePer;\nuniform vec3 roomDims;\n\nin vec4 vVertex;\nin vec3 vNormal;\n\nvoid main()\n{\n\tfloat aoLight\t\t= 1.0 - length( vVertex.xyz ) * ( 0.0015 + ( power * 0.005 ) );\n\t\n\tfloat ceiling\t\t= 0.0;\n\tif( vNormal.y < -0.5 ) ceiling = 1.0;\n\t\n\tfloat yPer = clamp( vVertex.y/roomDims.y, 0.0, 1.0 );\n\tfloat ceilingGlow\t= pow( yPer, 2.0 ) * 0.25;\n\tceilingGlow\t\t\t+= pow( yPer, 200.0 );\n\tceilingGlow\t\t\t+= pow( max( yPer - 0.7, 0.0 ), 3.0 ) * 4.0;\n\t\n\tvec3 finalColor\t\t= vec3( aoLight + ( ceiling + ceilingGlow * timePer ) * lightPower );\n\t\n\toutColor.rgb\t= finalColor;\n\toutColor.a\t\t= 1.0;\n}"},materials={};
+const materialVS=cameraGL+`
+layout(location=0)in vec3 position;
+layout(location=1)in vec4 rgba;
+layout(location=2)in vec3 normal;
+layout(location=3)in vec4 particle;
+layout(location=4)in vec4 paint;
+layout(location=5)in vec3 tilt;
+uniform int shape;
+out vec4 vVertex,vColor;out vec3 vNormal,vEyeDir,eyeDir,vLightPos,vLightDir;
+out vec2 uv;out float vVertexLength,objectRadius;
+void main(){
+ vec3 w=position;vNormal=normal;vColor=rgba;uv=rgba.xy;objectRadius=particle.w;
+ if(shape>0){
+   vec3 p=position;
+   if(shape==2){
+      p.xz*=.9*pow(max(0.,p.y*.5+.5),.3);
+      vec3 n=normalize(tilt);
+      p=p*cos(2.)+cross(n,p)*sin(2.)+n*dot(n,p)*(1.-cos(2.));
+   }
+   w=particle.xyz+p*particle.w;vNormal=normalize(p);vColor=paint;
+ }
+ if(shape==-1)uv=vec2(rgba.x,rgba.y);
+ vVertex=vec4(w,1.);vEyeDir=normalize(eye-w);eyeDir=vEyeDir;
+ vLightPos=vec3(0,500,0);vLightDir=vLightPos-w;vVertexLength=length(w);
+ gl_Position=project(w);
+}`;
+const lightMap=texture(8,2,null,gl.RGBA32F,gl.FLOAT,gl.NEAREST),lightData=new Float32Array(64);
+let lightCount=0;
+function lighting(){
+ const lights=(scene.lights?.()||[]).slice(0,8);lightCount=lights.length;
+ lightData.fill(0);
+ lights.forEach((a,i)=>{lightData.set([...a.p,a.r||0],4*i);lightData.set([...scale(a.c,a.a??1),1],32+4*i)});
+ bind(lightMap,2);gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,8,2,gl.RGBA,gl.FLOAT,lightData);
+}
+function material(key,shape=0){
+ if(!materials[key]){
+   let f=sourceMaterials[key];
+   if(!f)throw Error('Missing shader '+key);
+   if(['balloons','node','shockwave','confetti'].includes(key))f=f.replace(/uniform\s+vec3\s+color;/,'in vec4 vColor;').replace(/\bcolor\b/g,'vColor.rgb');
+   if(key==='particle')f=f.replace(/uniform\s+float\s+charge;/,'').replace(/\bcharge\b/g,'vColor.x')
+     ;
+   if(key==='shockwave')f=f.replace(/uniform\s+float\s+alpha;/,'').replace(/\balpha\b/g,'vColor.w');
+   if(key==='shard')f=f.replace('vColor.rgb * ao','vec3(0.) * ao');
+   try{materials[key]=program(materialVS,'in vec2 uv;out vec4 outColor;\n'+f)}
+   catch(e){throw Error(key+' shader '+e.message)}
+ }
+ const u=use(materials[key]);gl.uniform1i(u.shape,shape);
+ gl.uniform3fv(u.eyePos,eye);gl.uniform3fv(u.roomDim,D);gl.uniform3fv(u.roomDims,D);
+ gl.uniform1f(u.power,power);gl.uniform1f(u.mainPower,power);gl.uniform1f(u.lightPower,.5+.5*cos(power*Math.PI*5));
+ gl.uniform1f(u.timePer,.5+1.5*speed/config.max);gl.uniform1f(u.time,performance.now()/1000);
+ gl.uniform1i(u.cubeMap,3);bind(env,3,gl.TEXTURE_CUBE_MAP);
+ gl.uniform1i(u.lightsTex,2);gl.uniform1i(u.lanternsTex,2);bind(lightMap,2);
+ gl.uniform1f(u.numLights,lightCount);gl.uniform1f(u.invNumLights,.125);gl.uniform1f(u.invNumLightsHalf,.0625);
+ gl.uniform1f(u.att,key==='hair'?1.15:key==='room'&&config.name==='Flocking'?1.25:key==='room'&&config.name==='Annihilation'?1.075:1.015);
+ if(config.name==='Annihilation'){
+   const a=channels[0];gl.uniform4fv(u.matter,a.subarray(0,4));gl.uniform4fv(u.antimatter,a.subarray(4,8));
+ }
+ return u;
+}
+function send(key,type=gl.TRIANGLES,shape=0){
+ if(!count)return;
+ material(key,shape);gl.bindVertexArray(vao);upload();gl.drawArrays(type,0,count/10);count=0;
+}
+function instances(key,detail=2){
+ if(!count)return;
+ const [v,n]=meshes[detail];material(key,1);gl.bindVertexArray(v);upload();gl.drawArraysInstanced(gl.TRIANGLES,0,n,count/8);count=0;
+}
+function spriteBatch(i,t,c=W,alpha=1){
+ records(i,6,(a,j)=>{
+  const angle=a[j+5]*tau/360,r=a[j+3];
+  quad(xyz(a,j),scale(circle(right,up,angle),r),scale(circle(up,right,-angle),r),c,alpha*a[j+4]);
+ });
+ flush(gl.TRIANGLES,2,t);
+}
+function cubeAt(p,r,c,rot=axes,normals=false){
+ for(let i=0;i<3;i++){
+  const n=rot[i],s=dot(n,sub(eye,p))>0?1:-1;
+  if(normals){const a=count;quad(add(p,n,r*s*.5),scale(rot[(i+1)%3],r),scale(rot[(i+2)%3],r),c);for(let j=a+7;j<count;j+=10)data.set(scale(n,s),j);continue}
+  quad(add(p,n,r*s*.5),scale(rot[(i+1)%3],r),scale(rot[(i+2)%3],r),typeof c==='function'?c(scale(n,s)):c);
+ }
+}
+function rotation(x,y,z){
+ const a=cos(x),b=sin(x),c=cos(y),d=sin(y),e=cos(z),f=sin(z);
+ return [[c*e,c*f,-d],[b*d*e-a*f,b*d*f+a*e,b*c],[a*d*e+b*f,a*d*f-b*e,a*c]];
+}
+
+function createScene(){
+  return {help:'The original Cornell box lighting study. Arrow keys change viewpoints. G changes the gravity flag in this empty room. S starts or saves a video recording.',draw(){}};
+}
+
+const nav=$('nav'),slider=$('input'),help=$('#help');
+let timeout,recording,recorder;
+function reveal(){
+  nav.classList.remove('idle');clearTimeout(timeout);
+  timeout=setTimeout(()=>{if(help.hidden)nav.classList.add('idle')},4000);
+}
+function sync(){
+  slider.value=speed;$('output').value=Math.round(100*speed/config.max)+'%';
+  $('#pause').textContent=paused?'Resume':'Pause';
+  $('#power').textContent=config.switch[target];
+  if(scene.presets)$('#preset').value=scene.preset;
+  for(const b of document.querySelectorAll('[data-key]')){
+    const active=scene.active?.(b.dataset.key);
+    if(active!=null)b.setAttribute('aria-pressed',String(active));
+  }
+  scene.sync?.();reveal();
+}
+function saveVideo(){
+  if(recording){recorder.stop();recording=false;$('#status').textContent='';return}
+  const chunks=[];recorder=new MediaRecorder(canvas.captureStream(30));
+  recorder.ondataavailable=e=>chunks.push(e.data);
+  recorder.onstop=()=>{
+    const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(chunks,{type:recorder.mimeType}));
+    a.download=config.name+(recorder.mimeType.includes('mp4')?'.mp4':'.webm');a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000);
+  };
+  recorder.start();recording=true;$('#status').textContent='Recording · S to save';
+}
+function action(k){
+  if(k===' '){target=1-target;scene.toggle?.()}
+  else if(k==='p')paused=!paused;
+  else if(k==='?'||k==='Escape')help.hidden=k==='Escape'||!help.hidden;
+  else if(k==='s'&&config.record)saveVideo();
+  else if(k==='g'&&config.name==='_Room')gravity=!gravity;
+  else if(k.startsWith('Arrow')&&!scene.arrows){
+    view=['ArrowRight','ArrowUp','ArrowDown','ArrowLeft'].indexOf(k);
+    rest=[home,[.9*D[0],.9*D[1],-.9*D[2]],[-.9*D[0],-.9*D[1],-.9*D[2]],[D[0]*.95,0,0]][view];
+  }else scene.key?.(k);
+  sync();
+}
+function button(b,f){b.onclick=e=>{f();if(e.detail)b.blur();sync()}}
+function controls(){
+  slider.min=config.min;slider.step=.1;slider.max=config.max;slider.oninput=()=>{speed=+slider.value;sync()};
+  $('#notes').textContent=scene.help;
+  if(scene.presets){
+    const s=document.createElement('select');s.id='preset';s.setAttribute('aria-label','Preset');
+    for(const [k,t] of scene.presets)s.add(new Option(k+' · '+t,k));
+    s.onchange=()=>{action(s.value);s.blur()};$('#custom').append(s);
+  }
+  for(const [key,title] of scene.buttons||[]){
+    const b=document.createElement('button');b.textContent=title;b.title=title+' ('+key.toUpperCase()+')';b.dataset.key=key;
+    $('#custom').append(b);button(b,()=>action(key));
+  }
+  button($('#info'),()=>action('?'));button($('#pause'),()=>action('p'));button($('#power'),()=>action(' '));
+  button($('#view'),()=>scene.view?scene.view():action(['ArrowRight','ArrowUp','ArrowDown','ArrowLeft'][(view+1)%4]));
+  button($('#full'),()=>document.fullscreenElement?document.exitFullscreen():document.documentElement.requestFullscreen());
+  $('#full').hidden=!document.fullscreenEnabled;
+  window.addEventListener('keydown',e=>{
+    if(e.metaKey||e.ctrlKey||e.altKey||e.target.matches('select')||e.key===' '&&e.target.matches('button'))return;
+    if(e.key.startsWith('Arrow')&&e.target===slider)return;
+    if(e.repeat&&!scene.repeat)return;
+    if(e.key.length===1||e.key.startsWith('Arrow')||e.key==='Escape'){
+      e.preventDefault();action(e.key.length===1&&!scene.caseSensitive?e.key.toLowerCase():e.key);
+    }
+  });
+  let start;
+  canvas.oncontextmenu=e=>e.preventDefault();
+  canvas.onpointerdown=e=>{
+    help.hidden=true;canvas.setPointerCapture(e.pointerId);start=[e.clientX,e.clientY,e.button];scene.down?.(...start);reveal();
+  };
+  window.addEventListener('pointermove',reveal);
+  canvas.onpointermove=e=>{
+    scene.hover?.(e.clientX,e.clientY);if(!start)return;
+    const x=e.clientX-start[0],y=(e.clientY-start[1])*(config.name==="Matter"?2:1);
+    if(scene.move?.(x,y,start[2],e.clientX,e.clientY))return;
+    drag=scale([x,y,Math.hypot(x,y)],config.drag);
+  };
+  canvas.onpointerup=e=>{
+    if(start&&Math.hypot(e.clientX-start[0],e.clientY-start[1])<6)scene.click?.(e.clientX,e.clientY,start[2]);
+    scene.up?.();
+  };
+  canvas.onlostpointercapture=()=>{start=null;drag=zero;scene.up?.()};
+  canvas.onwheel=e=>{
+    if(e.ctrlKey)return;e.preventDefault();
+    if(scene.wheel&&scene.wheel(e.deltaY,e.shiftKey)!==false)return;speed=clamp(speed+Math.sign(e.deltaY)*Math.ceil(abs(e.deltaY)/30),config.min,config.max);
+    sync();
+  };
+  sync();
+}
+let last,debt=0,drawnFrames=0;
+function frame(now){
+  eyeoBefore();
+  const secs=clamp((now-last)/1000,0,.08);last=now;
+  if(secs>0)fps+=(1/secs-fps)*.05;
+  debt+=secs;
+  while(debt>=1/60){
+    spring();scene.camera?.();
+    if(!paused&&speed){time+=speed/60;scene.step?scene.step(speed/60):typeof stepNative==="function"&&stepNative(speed/60)}
+    debt-=1/60;
+  }
+
+  render();drawnFrames++;sendEyeo?.(canvas);requestAnimationFrame(frame);
+}
+Promise.all([load(),typeof initNative==='function'?initNative(D):null]).then(()=>{
+ scene=createScene();controls();render();eyeoReady=true;eyeoBegin();last=performance.now();requestAnimationFrame(frame);
+}).catch(fail);
+
+// Bridge inside an isolated Eyeo page. Copy immediately after WebGL draws.
+let receiveEyeo,sendEyeo,eyeoReady=false,eyeoOptions={};
+const eyeoName='_Room';
+const eyeoBaseSpeed=speed;
+const eyeoKeys={Star:['8',' '],BubbleChamber:['6','m'],BigBang:[' '],Shockwaves:['2','s'],Matter:['8',' '],Annihilation:[' ','9'],Forces:[' '],Catalog:['2',' '],Terrain:[' ','ArrowUp'],_Room:[' '],Flocking:['l']};
+function eyeoKey(key){
+ if(key==='Space')key=' ';
+ if(eyeoName==='Star')canvas.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true}));
+ else action(String(key));
+}
+function eyeoBegin(){
+ if(!eyeoReady||!receiveEyeo||sendEyeo)return;
+ const [ready,draw]=receiveEyeo;
+ sendEyeo=draw;
+ for(const k of eyeoKeys[eyeoName]||[])eyeoKey(k);
+ ready({key:eyeoKey,set(opts){eyeoOptions=opts},release(){sendEyeo=null;receiveEyeo=null;gl.getExtension('WEBGL_lose_context')?.loseContext()}});
+}
+window.eyeoConnect=(ready,draw)=>{receiveEyeo=[ready,draw];eyeoBegin()};
+function eyeoBefore(){
+ if(!sendEyeo)return;
+ const value=k=>typeof eyeoOptions[k]==='function'?eyeoOptions[k]():eyeoOptions[k];
+ try{
+  const rate=value('speed'),dark=value('dark'),stop=value('pause'),cameraInput=value('drag');
+  if(Number.isFinite(rate))speed=Math.max(0,Math.min(eyeoName==='Star'?120:config.max,rate*eyeoBaseSpeed));
+  if(dark!=null&&Boolean(dark)!==Boolean(target))eyeoKey(' ');
+  if(stop!=null)paused=!!stop;
+  if(Array.isArray(cameraInput)&&cameraInput.length>=2){
+   const [x,y]=cameraInput;
+   if(Number.isFinite(x)&&Number.isFinite(y))drag=[x,y,Math.hypot(x,y)];
+  }
+ }catch(e){console.warn('Eyeo control error',e);eyeoOptions={}}
+}
+
+</script></html>
